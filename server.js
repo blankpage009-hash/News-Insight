@@ -1278,32 +1278,62 @@ function aiModelsPublic(entry) {
   };
 }
 
-// refresh=1 이면 담아 둔 목록을 버리고 구글에 다시 묻는다(설정의 '목록 새로고침').
+// [2026-12-07] Render(싱가포르) IP 를 구글이 '미지원 지역'으로 막아(400 FAILED_PRECONDITION · User location is not supported)
+//   구글 호출은 사용자 브라우저(한국 IP)가 한다. 서버는 브라우저가 받아 온 모델 목록을 받아 거르고 정리만 한다.
+//   화면이 보내는 모양 : [{ name: 'models/gemini-…', supportedGenerationMethods: [...] }]. 엉뚱한 값은 버린다.
+function modelsFromBody(v) {
+  if (!Array.isArray(v) || v.length > 2000) return null;
+  return v.filter(isPlainObj).map((m) => ({
+    name: typeof m.name === 'string' ? m.name.slice(0, 120) : '',
+    supportedGenerationMethods: Array.isArray(m.supportedGenerationMethods)
+      ? m.supportedGenerationMethods.filter((x) => typeof x === 'string').slice(0, 20) : [],
+  }));
+}
+
+// 담아 둔 목록이 없거나 오래됐거나 refresh=1(설정의 '목록 새로고침')이면 code: 'need_list' →
+//   화면이 구글에서 목록을 받아 PUT /api/ai-models 로 보낸다.
 //   오류는 AI 라우트와 같이 200 + code — 화면이 401 을 '로그인 만료'로 읽기 때문이다.
 app.get('/api/ai-models', async (req, res) => {
   const ai = await aiKeyForRequest(req, res);
   if (!ai) return;
-  const keyId = geminiKeyId(ai.key);
-  let entry = aiModelsCache.get(keyId);
-  if (!entry || Date.now() - entry.ts > AI_MODELS_TTL || req.query.refresh) {
-    const got = await listGeminiModels(ai.key);
-    if (got.bad) return res.json({ error: got.bad.error, ...(got.bad.code ? { code: got.bad.code } : {}) });
-    entry = setAiModelsCache(keyId, textModelIds(got.models));
-  }
+  const entry = aiModelsCache.get(geminiKeyId(ai.key));
   res.set('Cache-Control', 'no-store');
+  if (!entry || Date.now() - entry.ts > AI_MODELS_TTL || req.query.refresh) return res.json({ code: 'need_list' });
   res.json(aiModelsPublic(entry));
 });
 
-// 본문 { key }. 구글에 확인한 뒤 암호화해 저장한다. 응답에는 끝 4자리만.
+app.put('/api/ai-models', async (req, res) => {
+  const ai = await aiKeyForRequest(req, res);
+  if (!ai) return;
+  const models = modelsFromBody(req.body?.models);
+  if (!models) return res.json({ error: '모델 목록 모양이 올바르지 않습니다.' });
+  res.set('Cache-Control', 'no-store');
+  res.json(aiModelsPublic(setAiModelsCache(geminiKeyId(ai.key), textModelIds(models))));
+});
+
+// 본인 키 원문. 화면이 구글을 직접 부르는 데 쓴다(메모리에만 둔다). 로그인한 본인에게만 · 어디에도 담아 두지 않게 no-store.
+app.get('/api/ai-key/raw', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const ai = await aiKeyForRequest(req, res);
+  if (!ai) return;
+  res.json({ key: ai.key });
+});
+
+// 본문 { key, models }. models = 화면이 그 키로 구글에서 받아 온 목록(= 화면이 키를 확인했다는 뜻).
+//   models 가 없으면 예전처럼 서버가 구글에 확인한다(Render 에서는 지역 차단으로 실패한다). 응답에는 끝 4자리만.
 app.put('/api/ai-key', async (req, res) => {
   if (!SUPABASE_ENABLED || !AI_KEY_CIPHER_KEY) return res.status(503).json({ error: '서버에 AI 키 저장 설정이 없습니다.' });
   const key = typeof req.body?.key === 'string' ? req.body.key.trim() : '';
-  // 지금 구글 키는 39자(AIza…)다. 모양이 바뀌어도 막히지 않게 글자 종류와 길이만 본다
+  // 지금 구글 키는 39자(AIza…) 또는 53자(AQ.…)다. 모양이 바뀌어도 막히지 않게 글자 종류와 길이만 본다
   if (!/^[A-Za-z0-9._-]{20,200}$/.test(key)) {
     return res.status(400).json({ error: '구글 AI 키 모양이 아닙니다. AI Studio 에서 복사한 키를 그대로 붙여 넣으세요.', code: 'ai_key_invalid' });
   }
-  const { bad, models } = await listGeminiModels(key);
-  if (bad) return res.status(bad.status).json({ error: bad.error, code: bad.code });
+  let models = modelsFromBody(req.body?.models);
+  if (!models) {
+    const got = await listGeminiModels(key);
+    if (got.bad) return res.status(got.bad.status).json({ error: got.bad.error, code: got.bad.code });
+    models = got.models;
+  }
   // [P9] 확인하며 받은 목록을 그대로 담아 둔다 → 저장 직후 드롭다운이 구글을 다시 부르지 않는다
   const modelsEntry = setAiModelsCache(geminiKeyId(key), textModelIds(models));
   const uid = req.user.id;
@@ -4603,6 +4633,9 @@ function geminiHeaders(apiKey) {
   return { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey };
 }
 
+// 요청 모양. 브라우저가 부를 때도 prep 으로 이 값을 받아 쓴다(한 곳에서만 바꾸게)
+const GEMINI_GEN_CONFIG = { temperature: 0.2, responseMimeType: 'application/json' };
+
 async function callGeminiOnce(model, prompt, limitOverrideMs, apiKey) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
   // 남은 전체 시간이 모델 상한보다 짧으면 그만큼만 기다린다 (호출자가 넘겨준다)
@@ -4616,7 +4649,7 @@ async function callGeminiOnce(model, prompt, limitOverrideMs, apiKey) {
       headers: geminiHeaders(apiKey),
       body: JSON.stringify({
         contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: { temperature: 0.2, responseMimeType: 'application/json' },
+        generationConfig: GEMINI_GEN_CONFIG,
       }),
     });
     if (!r.ok) {
@@ -5060,6 +5093,95 @@ function withFallbackNote(result, fellBackFrom) {
   return fellBackFrom ? { ...result, fellBackFrom } : result;
 }
 
+// deep-brief · insight 공통 : 원문(못 읽으면 네이버 요약문)을 AI 에 줄 길이로 자른다. 못 읽으면 { error }.
+async function articleTextForAI(req, url) {
+  // [수정] 언론사 원문 → 네이버 뉴스 → 네이버 모바일 순으로 자동 재시도
+  let body = await fetchArticleTextSmart(url, req.query.naver, 300);
+  let partial = false;
+  // 그래도 짧으면, 최소한 요약문(네이버 제공 설명)이라도 근거로 사용한다
+  if (!body || body.length < 200) {
+    const desc = String(req.query.desc || '').slice(0, 1200).trim();
+    if (desc.length >= 60) {
+      body = desc;
+      partial = true;   // 본문이 아니라 요약문 기반임을 표시
+    }
+  }
+  if (!body || body.length < 60) {
+    return { error: '원문 본문을 읽지 못했습니다. 해당 언론사가 자동 수집을 막았을 수 있습니다. (원문 보기로 확인해 주세요)' };
+  }
+  // [토큰 절약] 본문을 3500자로 줄인다. 앞부분에 핵심이 몰려 있어 품질은 크게 안 떨어지면서 사용량을 아낀다.
+  return { text: body.slice(0, 3500), partial };
+}
+
+// AI 가 준 글을 JSON 으로. 모양이 틀리면 null
+function parseAiJson(raw) {
+  try {
+    const v = JSON.parse(String(raw).replace(/```json|```/g, '').trim());
+    return isPlainObj(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+// -----------------------------------------------------------------
+// [2026-12-07] 구글 호출을 브라우저로 : Render(싱가포르) IP 를 구글이 '미지원 지역'으로 막는다.
+//   ① GET ...?prep=1 : 서버가 원문을 읽어 프롬프트 · 요청 모양 · 후보 순서를 준다 (캐시에 있으면 결과를 바로 준다)
+//   ② 브라우저가 사용자 키로 구글을 부른다(한국 IP)
+//   ③ POST .../result : 서버가 해석해 캐시에 담는다(같은 기사를 여는 다른 사람도 6시간 바로 본다)
+//   엉뚱한 결과가 캐시에 들어가지 않게, ①에서 프롬프트를 준 (사용자, 종류, 기사) 짝만 10분 동안 ③을 받는다.
+// -----------------------------------------------------------------
+const AI_PREP_TTL = 1000 * 60 * 10;
+const AI_PREP_MAX = 2000;
+const AI_RESULT_MAX_CHARS = 20000;   // 실제 결과는 2~4KB. 넉넉히 잡되 끝없이 받지는 않는다
+const aiPrepared = new Map();        // `${사용자}|${종류}|${기사 주소}` -> { ts, partial }
+
+function rememberAiPrep(uid, kind, url, partial) {
+  const k = `${uid}|${kind}|${url}`;
+  aiPrepared.delete(k);
+  aiPrepared.set(k, { ts: Date.now(), partial });
+  if (aiPrepared.size > AI_PREP_MAX) aiPrepared.delete(aiPrepared.keys().next().value);
+}
+
+function takeAiPrep(uid, kind, url) {
+  const k = `${uid}|${kind}|${url}`;
+  const hit = aiPrepared.get(k);
+  aiPrepared.delete(k);
+  return hit && Date.now() - hit.ts < AI_PREP_TTL ? hit : null;
+}
+
+// 브라우저가 서버 callGeminiOnce · callGeminiAuto 와 같은 규칙으로 부르도록 필요한 값을 함께 내려준다
+function aiPrepBody(prompt, partial) {
+  return {
+    prep: {
+      prompt, partial,
+      generationConfig: GEMINI_GEN_CONFIG,
+      candidates: MODEL_CANDIDATES,
+      timeouts: Object.fromEntries(MODEL_CANDIDATES.map((m) => [m, geminiTimeoutFor(m)])),
+      defaultTimeoutMs: GEMINI_TIMEOUT_MS,
+      totalBudgetMs: GEMINI_TOTAL_BUDGET_MS,
+      minTryMs: GEMINI_MIN_TRY_MS,
+    },
+  };
+}
+
+// 본문 { url, raw, model, fellBackFrom? }. 오류는 AI 라우트와 같이 200 + error (401 은 '로그인 만료'로 읽힌다)
+function saveAiResult(req, res, { kind, cache, cacheKey, field }) {
+  const b = req.body || {};
+  const url = typeof b.url === 'string' ? b.url : '';
+  const raw = typeof b.raw === 'string' ? b.raw : '';
+  const model = typeof b.model === 'string' && AI_MODEL_RE.test(b.model) ? b.model : '';
+  const fellBackFrom = typeof b.fellBackFrom === 'string' && AI_MODEL_RE.test(b.fellBackFrom) ? b.fellBackFrom : '';
+  if (!url || !raw || raw.length > AI_RESULT_MAX_CHARS || !model) return res.json({ error: 'AI 결과 모양이 올바르지 않습니다.' });
+  const prep = takeAiPrep(req.user.id, kind, url);
+  if (!prep) return res.json({ error: '정리를 시작한 지 오래돼 결과를 받지 못했습니다. 다시 열어 주세요.' });
+  const out = parseAiJson(raw);
+  if (!out) return res.json({ error: 'AI 응답을 해석하지 못했습니다. 다시 시도해 주세요.' });
+  out.model = model;
+  if (prep.partial) out.partial = true;   // 요약문만으로 정리한 경우
+  cache.set(cacheKey(url), { ts: Date.now(), [field]: out });
+  res.json(withFallbackNote(out, fellBackFrom));
+}
+
 app.get('/api/deep-brief', async (req, res) => {
   const url = req.query.url;
   const title = String(req.query.title || '').slice(0, 200);
@@ -5073,44 +5195,31 @@ app.get('/api/deep-brief', async (req, res) => {
   if (cached && Date.now() - cached.ts < BRIEF_TTL) return res.json(cached.brief);
 
   try {
-    // [수정] 언론사 원문 → 네이버 뉴스 → 네이버 모바일 순으로 자동 재시도
-    let body = await fetchArticleTextSmart(url, req.query.naver, 300);
-    let partial = false;
-
-    // 그래도 짧으면, 최소한 요약문(네이버 제공 설명)이라도 근거로 사용한다
-    if (!body || body.length < 200) {
-      const desc = String(req.query.desc || '').slice(0, 1200).trim();
-      if (desc.length >= 60) {
-        body = desc;
-        partial = true;   // 본문이 아니라 요약문 기반임을 표시
-      }
+    const art = await articleTextForAI(req, url);
+    if (art.error) return res.json({ error: art.error });
+    const prompt = `${BRIEF_PROMPT}\n\n[기사 제목]\n${title}\n\n[기사 본문]\n${art.text}`;
+    if (req.query.prep) {
+      rememberAiPrep(req.user.id, 'brief', url, art.partial);
+      return res.json(aiPrepBody(prompt, art.partial));
     }
 
-    if (!body || body.length < 60) {
-      return res.json({ error: '원문 본문을 읽지 못했습니다. 해당 언론사가 자동 수집을 막았을 수 있습니다. (원문 보기로 확인해 주세요)' });
-    }
-
-    // [토큰 절약] 본문을 3500자로 줄인다. 앞부분에 핵심이 몰려 있어
-    //   품질은 크게 안 떨어지면서 토큰(=사용량)을 아낄 수 있다.
-    const bodyForAI = body.slice(0, 3500);
-
-    const { text: raw, model, fellBackFrom } = await callGemini(`${BRIEF_PROMPT}\n\n[기사 제목]\n${title}\n\n[기사 본문]\n${bodyForAI}`, ai.key, aiModelPick(req));
-
-    let brief;
-    try {
-      brief = JSON.parse(raw.replace(/```json|```/g, '').trim());
-    } catch {
-      return res.json({ error: 'AI 응답을 해석하지 못했습니다. 다시 시도해 주세요.' });
-    }
+    // prep 없는 옛 방식 : 서버가 직접 구글을 부른다(Render 에서는 지역 차단으로 실패한다)
+    const { text: raw, model, fellBackFrom } = await callGemini(prompt, ai.key, aiModelPick(req));
+    const brief = parseAiJson(raw);
+    if (!brief) return res.json({ error: 'AI 응답을 해석하지 못했습니다. 다시 시도해 주세요.' });
 
     brief.model = model || 'Gemini';
-    if (partial) brief.partial = true;   // 요약문만으로 정리한 경우
+    if (art.partial) brief.partial = true;   // 요약문만으로 정리한 경우
     briefCache.set(url, { ts: Date.now(), brief });
     res.json(withFallbackNote(brief, fellBackFrom));
   } catch (err) {
     console.error('[deep-brief]', err.message);
     res.json(aiErrorBody(err));
   }
+});
+
+app.post('/api/deep-brief/result', (req, res) => {
+  saveAiResult(req, res, { kind: 'brief', cache: briefCache, cacheKey: (u) => u, field: 'brief' });
 });
 
 // -----------------------------------------------------------------
@@ -5196,42 +5305,32 @@ app.get('/api/insight', async (req, res) => {
   if (cached && Date.now() - cached.ts < INSIGHT_TTL) return res.json(cached.insight);
 
   try {
-    // deep-brief와 동일하게: 언론사 원문 → 네이버 뉴스 → 네이버 모바일 순으로 자동 재시도
-    let body = await fetchArticleTextSmart(url, req.query.naver, 300);
-    let partial = false;
-
-    // 본문이 짧으면 네이버 요약문이라도 근거로 사용
-    if (!body || body.length < 200) {
-      const desc = String(req.query.desc || '').slice(0, 1200).trim();
-      if (desc.length >= 60) {
-        body = desc;
-        partial = true;
-      }
+    const art = await articleTextForAI(req, url);   // deep-brief 와 같은 원문 읽기
+    if (art.error) return res.json({ error: art.error });
+    const prompt = `${INSIGHT_PROMPT}\n\n[기사 제목]\n${title}\n\n[기사 본문]\n${art.text}`;
+    if (req.query.prep) {   // [2026-12-07] 구글은 브라우저가 부른다 (deep-brief prep 설명 참고)
+      rememberAiPrep(req.user.id, 'insight', url, art.partial);
+      return res.json(aiPrepBody(prompt, art.partial));
     }
 
-    if (!body || body.length < 60) {
-      return res.json({ error: '원문 본문을 읽지 못했습니다. 해당 언론사가 자동 수집을 막았을 수 있습니다. (원문 보기로 확인해 주세요)' });
-    }
-
-    const bodyForAI = body.slice(0, 3500);   // 토큰 절약 (deep-brief와 동일)
-
-    const { text: raw, model, fellBackFrom } = await callGemini(`${INSIGHT_PROMPT}\n\n[기사 제목]\n${title}\n\n[기사 본문]\n${bodyForAI}`, ai.key, aiModelPick(req));
-
-    let insight;
-    try {
-      insight = JSON.parse(raw.replace(/```json|```/g, '').trim());
-    } catch {
-      return res.json({ error: 'AI 응답을 해석하지 못했습니다. 다시 시도해 주세요.' });
-    }
+    // prep 없는 옛 방식 : 서버가 직접 구글을 부른다(Render 에서는 지역 차단으로 실패한다)
+    const { text: raw, model, fellBackFrom } = await callGemini(prompt, ai.key, aiModelPick(req));
+    const insight = parseAiJson(raw);
+    if (!insight) return res.json({ error: 'AI 응답을 해석하지 못했습니다. 다시 시도해 주세요.' });
 
     insight.model = model || 'Gemini';
-    if (partial) insight.partial = true;
+    if (art.partial) insight.partial = true;
     insightCache.set(insightKey(url), { ts: Date.now(), insight });
     res.json(withFallbackNote(insight, fellBackFrom));
   } catch (err) {
     console.error('[insight]', err.message);
     res.json(aiErrorBody(err));
   }
+});
+
+// 캐시 열쇠는 형식 버전을 붙인 insightKey(url) — GET 쪽 캐시 확인과 같은 열쇠여야 다시 열 때 바로 나온다
+app.post('/api/insight/result', (req, res) => {
+  saveAiResult(req, res, { kind: 'insight', cache: insightCache, cacheKey: insightKey, field: 'insight' });
 });
 
 // -----------------------------------------------------------------

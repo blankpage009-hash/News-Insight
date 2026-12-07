@@ -3100,6 +3100,15 @@
     const AI_MODEL_KEY = 'newsinsight:aimodel:v1';            // [P9] 고른 AI 모델('auto' 또는 모델 이름). 계정 설정(prefs.aiModel)의 사본
     const AI_MODEL_RE = /^gemini-[a-z0-9][a-z0-9.-]{0,60}$/;  // 서버 AI_MODEL_RE 와 같은 모양
     let aiModelList = null;   // [P9] 서버가 준 모델 목록 { autoFirst, recommended, other, fetchedAt }. 이 기기 저장소에는 두지 않는다
+    // [2026-12-07] 구글은 Render 서버 IP 를 '미지원 지역'으로 막는다 → 구글 호출은 이 브라우저가 한다.
+    //   그래서 본인 키 원문을 서버에서 받아 '메모리에만' 둔다(localStorage 에 두지 않음). 키 정보가 바뀌거나 로그아웃하면 지운다.
+    let aiKeyRaw = null;
+    // 이 탭에서 '자동'으로 성공한 모델 · 잠시 쉬는 모델(서버 geminiStateFor 의 active · cooling 과 같은 역할). 키가 바뀌면 비운다
+    let geminiTab = { active: null, cooling: new Map() };
+    function forgetAiKeyRaw() {
+      aiKeyRaw = null;
+      geminiTab = { active: null, cooling: new Map() };
+    }
     const SYNC_SAVED_BATCH = 50;     // 서버 한 요청 상한과 같은 값
     const SYNC_READ_BATCH = 200;
     const SYNC_RETRY_MS = 15000;
@@ -3274,6 +3283,7 @@
       const keys = [SAVED_STORAGE_KEY, READ_STORAGE_KEY, SYNC_PENDING_KEY, SYNC_OWNER_KEY, AI_KEY_FLAG_KEY, BLOCK_STORAGE_KEY];
       aiKeyInfo = undefined;
       aiModelList = null;
+      forgetAiKeyRaw();
       applyAiKeyUi();
       if (!(fromGate && neverSynced)) {
         // 테마는 계정이 아닌 이 기기의 설정이라 로그아웃해도 남긴다
@@ -9171,6 +9181,7 @@
 
     function setAiKeyInfo(v) {
       aiKeyInfo = v && typeof v === 'object' ? { last4: String(v.last4 || ''), broken: !!v.broken } : null;
+      forgetAiKeyRaw();   // 키를 바꿨거나 지웠거나 거절됐을 수 있다 → 다음에 쓸 때 서버에서 다시 받는다
       syncLsSet(AI_KEY_FLAG_KEY, JSON.stringify({ aiKey: aiKeyInfo }));
       applyAiKeyUi();
     }
@@ -9210,6 +9221,177 @@
       ['ai-key-save', 'ai-key-del'].forEach((id) => { const b = document.getElementById(id); if (b) b.disabled = on; });
     }
 
+    // 구글 오류 본문에서 '이유 코드 · 설명'만 뽑는다 (서버 geminiErrorReason 과 같은 방식)
+    async function googleErrorReason(r) {
+      const text = await r.text().catch(() => '');
+      try {
+        const e = JSON.parse(text).error || {};
+        const reason = (e.details || []).find((d) => d && d.reason)?.reason || e.status || '';
+        return { reason, why: [reason, e.message].filter(Boolean).join(' · ').slice(0, 200) };
+      } catch {
+        return { reason: '', why: text.slice(0, 200) };
+      }
+    }
+
+    // 이 키로 쓸 수 있는 모델 목록을 구글에 직접 묻는다(키 확인을 겸한다). 글 생성 한도는 쓰지 않는다.
+    //   돌려주는 것 : 성공 { models: [{ name, supportedGenerationMethods }] } · 실패 { error, code? }
+    async function googleListModels(key) {
+      const models = [];
+      let pageToken = '';
+      for (let page = 0; page < 5; page++) {   // 지금은 한 쪽이면 끝난다. 끝없이 돌지 않게 상한
+        let r;
+        try {
+          const ctl = new AbortController();
+          const timer = setTimeout(() => ctl.abort(), 10000);
+          r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`,
+            { headers: { 'x-goog-api-key': key }, signal: ctl.signal }).finally(() => clearTimeout(timer));
+        } catch {
+          return { error: '구글에 연결하지 못했습니다. 네트워크를 확인하고 다시 시도하세요.' };
+        }
+        if (!r.ok) {
+          const { why } = await googleErrorReason(r);
+          if (r.status === 400 || r.status === 401) return { code: 'ai_key_invalid', error: `구글이 이 키를 받지 않았습니다. AI Studio 에서 복사한 키가 맞는지 확인하세요. (구글 응답: ${why})` };
+          if (r.status === 403) return { code: 'ai_key_invalid', error: `이 키로는 Gemini API 를 쓸 수 없습니다. AI Studio 에서 만든 키인지, 키 사용 제한을 확인하세요. (구글 응답: ${why})` };
+          if (r.status === 429) return { error: '구글이 잠시 확인을 막았습니다. 1분쯤 뒤 다시 시도하세요.' };
+          return { error: `구글에 키를 확인하지 못했습니다(HTTP ${r.status}). 잠시 뒤 다시 시도하세요.` };
+        }
+        const data = await r.json().catch(() => ({}));
+        // 서버에는 거르는 데 필요한 두 칸만 보낸다(설명 글까지 보내면 수십 KB)
+        (Array.isArray(data.models) ? data.models : []).forEach((m) => models.push({ name: m.name, supportedGenerationMethods: m.supportedGenerationMethods }));
+        pageToken = typeof data.nextPageToken === 'string' ? data.nextPageToken : '';
+        if (!pageToken) break;
+      }
+      return { models };
+    }
+
+    // 본인 키 원문을 서버에서 받아 메모리에 둔다. 실패하면 { error, code } (서버 AI 라우트와 같은 모양)
+    async function getAiKeyRaw() {
+      if (aiKeyRaw) return { key: aiKeyRaw };
+      const res = await apiFetch('/api/ai-key/raw');
+      const data = await res.json().catch(() => ({}));
+      if (!data.key) return { error: data.error || `AI 키를 받지 못했습니다. (HTTP ${res.status})`, code: data.code };
+      aiKeyRaw = data.key;
+      return { key: aiKeyRaw };
+    }
+
+    // 모델 하나를 한 번 부른다. 실패면 err.status(구글이 대답함) 또는 err.noAnswer(시간 초과 · 연결 실패)
+    async function geminiOnce(prep, key, model, limitMs) {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), limitMs);
+      try {
+        const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+          method: 'POST',
+          signal: ctl.signal,
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+          body: JSON.stringify({ contents: [{ parts: [{ text: prep.prompt }] }], generationConfig: prep.generationConfig }),
+        });
+        if (!r.ok) {
+          const { reason, why } = await googleErrorReason(r);
+          const err = new Error(`Gemini ${r.status}: ${why}`);
+          err.status = r.status;
+          err.reason = reason;
+          err.why = why;
+          throw err;
+        }
+        const data = await r.json();
+        return data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      } catch (e) {
+        if (e?.status) throw e;
+        const err = new Error(ctl.signal.aborted ? `응답 없음(${Math.round(limitMs / 1000)}초 초과): ${model}` : `연결 실패: ${model}`);
+        err.noAnswer = true;
+        throw err;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    // 키 자체를 거절 : 모델을 바꿔도 같다 (서버 isGeminiKeyHardRejected 와 같은 기준)
+    function geminiKeyRejected(e) {
+      return e?.status === 401 || (e?.status === 400 && (e.reason === 'API_KEY_INVALID' || /api[_ ]key/i.test(e.why || '')));
+    }
+
+    function coolGeminiTab(model, e) {
+      if (e.status === 429) geminiTab.cooling.set(model, Date.now() + 10 * 60000);   // 서버와 같이 10분
+      else if (e.noAnswer) geminiTab.cooling.set(model, Date.now() + 3 * 60000);     // 3분
+    }
+    function isGeminiTabCooling(model) {
+      const until = geminiTab.cooling.get(model);
+      if (until && Date.now() >= until) geminiTab.cooling.delete(model);
+      return !!until && Date.now() < until;
+    }
+
+    // 서버 callGeminiModels · callGeminiAuto 의 규칙을 옮긴 것 : 고른 모델 먼저 → 자동 후보 순서.
+    //   404 · 403 · 429 · 5xx · 무응답 → 다음 후보, 키 거절 · 그 밖의 400 → 바로 멈춤, 전체 시간 상한 안에서만.
+    //   서버에 있던 '분당 13회 줄 세우기'와 429 뒤 긴 재시도는 옮기지 않았다(한 사람 브라우저라 다음 후보로 넘어가는 것으로 충분).
+    //   결과 { text, model, fellBackFrom? }
+    async function geminiFromBrowser(prep, key, pick) {
+      const deadline = Date.now() + prep.totalBudgetMs;
+      const limitOf = (m) => prep.timeouts[m] || prep.defaultTimeoutMs;
+      const fails = [];
+      // isPick : 고른 모델은 키 거절만 빼고 무엇이든 자동 순서로 넘긴다(그 모델만 요청 모양을 못 받는 400 도 있다 — 서버와 같음)
+      const fail = (model, e, isPick = false) => {
+        if (geminiKeyRejected(e)) throw e;
+        fails.push(e);
+        coolGeminiTab(model, e);
+        if (geminiTab.active === model) geminiTab.active = null;
+        const next = isPick || e.noAnswer || [403, 404, 429].includes(e.status) || e.status >= 500;
+        console.warn(`[Gemini] ${model} 실패(${e.noAnswer ? '응답없음' : `HTTP ${e.status}`})${next ? ' → 다음 후보' : ''}`);
+        if (!next) throw e;
+      };
+      if (pick && !isGeminiTabCooling(pick)) {
+        try {
+          const text = await geminiOnce(prep, key, pick, limitOf(pick));
+          geminiTab.cooling.delete(pick);
+          return { text, model: pick };
+        } catch (e) { fail(pick, e, true); }
+      }
+      const order = [...new Set([geminiTab.active, ...prep.candidates].filter((m) => m && m !== pick))];
+      const awake = order.filter((m) => !isGeminiTabCooling(m));
+      for (const model of (awake.length ? awake : order)) {
+        const remain = deadline - Date.now();
+        if (fails.length && remain < prep.minTryMs) break;
+        try {
+          const text = await geminiOnce(prep, key, model, Math.min(limitOf(model), remain));
+          geminiTab.active = model;
+          geminiTab.cooling.delete(model);
+          return pick ? { text, model, fellBackFrom: pick } : { text, model };
+        } catch (e) { fail(model, e); }
+      }
+      // 서버 [원인 고르기]와 같은 순서로 알맞은 안내 하나를 고른다
+      const has = (fn) => fails.some(fn);
+      if (has((e) => e.status >= 500)) throw new Error('AI 서버가 잠시 붐비고 있어요. 30초쯤 뒤에 다시 시도해 주세요.');
+      if (has((e) => e.status === 429)) throw new Error('내 AI 키의 무료 사용량 한도에 도달했어요. 1분쯤 뒤 다시 시도해 주세요. 계속 안 되면 하루 한도일 수 있으니 설정에서 다른 AI 모델을 골라 보세요.');
+      if (has((e) => e.noAnswer)) throw new Error('AI 서버에서 응답이 오지 않았어요. 잠시 후 다시 시도해 주세요.');
+      const denied = fails.find((e) => e.status === 403);
+      if (denied) throw denied;   // 해 본 모델이 모두 403(나머지는 404) → 키 문제
+      throw new Error('이 키로 쓸 수 있는 Gemini 모델을 찾지 못했습니다. 설정에서 다른 AI 모델을 골라 보거나 잠시 뒤 다시 시도해 주세요.');
+    }
+
+    // 주요 내용 · Insight 공통 : prep(서버가 원문을 읽어 프롬프트) → 이 브라우저가 구글 호출 → result(서버가 해석 · 캐시).
+    //   돌려주는 것은 예전 서버 응답과 같은 모양(결과 또는 { error, code? }) → 그리는 쪽은 그대로 쓴다.
+    async function aiViaBrowser(path, params) {
+      params.set('prep', '1');
+      const res = await apiFetch(`${path}?${params.toString()}`);
+      const data = await res.json();
+      if (!data.prep) return data;   // 캐시에 있던 결과 · 키 없음 · 원문 못 읽음
+      const k = await getAiKeyRaw();
+      if (k.error) return k;
+      let out;
+      try {
+        out = await geminiFromBrowser(data.prep, k.key, params.get('model') || '');
+      } catch (e) {
+        if (geminiKeyRejected(e) || e.status === 403) {
+          return { code: 'ai_key_invalid', error: `구글이 등록한 AI 키를 받지 않았습니다(지웠거나 막힌 키일 수 있습니다). 설정에서 키를 다시 등록하세요. (구글 응답: HTTP ${e.status} ${e.why || ''})` };
+        }
+        return { error: e.status ? `AI 요청이 거절됐습니다. (구글 응답: HTTP ${e.status} ${e.why || ''})` : e.message };
+      }
+      const saved = await apiFetch(`${path}/result`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: params.get('url'), raw: out.text, model: out.model, ...(out.fellBackFrom ? { fellBackFrom: out.fellBackFrom } : {}) }),
+      });
+      return saved.json();
+    }
+
     async function saveAiKey() {
       const input = document.getElementById('ai-key-input');
       const key = input.value.trim();
@@ -9218,14 +9400,17 @@
       setAiKeyBusy(true);
       setAiKeyMsg('구글에 키를 확인하는 중…');
       try {
+        const got = await googleListModels(key);   // 서버가 아니라 이 브라우저가 확인한다(서버 IP 는 구글이 막음)
+        if (got.error) { setAiKeyMsg(got.error, 'err'); return; }
         const res = await apiFetch('/api/ai-key', {
-          method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key }),
+          method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key, models: got.models }),
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data.ok) { setAiKeyMsg(data.error || `저장하지 못했습니다. (HTTP ${res.status})`, 'err'); return; }
         input.value = '';   // 저장한 키는 화면에도 남기지 않는다
         aiModelList = data.models || null;   // [P9] 서버가 키를 확인하며 받은 목록 (없으면 설정을 열 때 다시 묻는다)
         setAiKeyInfo(data.aiKey);
+        aiKeyRaw = key;   // 방금 확인한 키 → 서버에서 다시 받지 않아도 된다(setAiKeyInfo 가 지운 뒤에 넣는다)
         setAiKeyMsg('저장했습니다. 이제 주요 내용 · Insight 를 볼 수 있습니다.', 'ok');
       } catch (e) {
         console.error(e);
@@ -9354,8 +9539,19 @@
       setAiModelMsg('내 키로 쓸 수 있는 모델을 확인하는 중…');
       renderAiModelSetting();
       try {
-        const res = await apiFetch(`/api/ai-models${refresh ? '?refresh=1' : ''}`);
-        const data = await res.json().catch(() => ({}));
+        let res = await apiFetch(`/api/ai-models${refresh ? '?refresh=1' : ''}`);
+        let data = await res.json().catch(() => ({}));
+        if (data.code === 'need_list') {
+          // 서버에 담아 둔 목록이 없다 → 이 브라우저가 구글에 묻고, 정리(추천 순서 · 설명)는 서버에 맡긴다
+          const k = await getAiKeyRaw();
+          const got = k.error ? k : await googleListModels(k.key);
+          if (got.models) {
+            res = await apiFetch('/api/ai-models', {
+              method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ models: got.models }),
+            });
+            data = await res.json().catch(() => ({}));
+          } else data = got;
+        }
         if (data.error) {
           if (data.code === 'no_ai_key') setAiKeyInfo(null);
           else if (data.code === 'ai_key_invalid') setAiKeyInfo({ last4: aiKeyInfo ? aiKeyInfo.last4 : '', broken: true });
@@ -9512,8 +9708,7 @@
         // [수정] 본문을 끝내 못 읽으면 네이버 요약문이라도 근거로 쓰도록 함께 전달
         if (Array.isArray(item.summary)) params.set('desc', item.summary.join(' ').slice(0, 1000));
         if (aiModelPick()) params.set('model', aiModelPick());   // [P9] 내가 고른 모델 (자동이면 안 보낸다)
-        const res = await apiFetch(`/api/deep-brief?${params.toString()}`);
-        const data = await res.json();
+        const data = await aiViaBrowser('/api/deep-brief', params);   // 구글은 이 브라우저가 부른다(서버 IP 는 구글이 막음)
         if (currentBriefId !== id) return;   // 그 사이 다른 기사를 열었으면 낡은 응답은 버린다
 
         if (data.error) {
@@ -9697,8 +9892,7 @@
         if (item.naverUrl) params.set('naver', item.naverUrl);
         if (Array.isArray(item.summary)) params.set('desc', item.summary.join(' ').slice(0, 1000));
         if (aiModelPick()) params.set('model', aiModelPick());   // [P9]
-        const res = await apiFetch(`/api/insight?${params.toString()}`);
-        const data = await res.json();
+        const data = await aiViaBrowser('/api/insight', params);   // 구글은 이 브라우저가 부른다(주요 내용과 같은 흐름)
         if (currentInsightId !== id) return;   // 낡은 응답은 버린다
 
         if (data.error) {
