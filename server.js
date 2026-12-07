@@ -1160,9 +1160,24 @@ function isGeminiKeyRejected(e) {
 }
 function aiErrorBody(err) {
   if (isGeminiKeyRejected(err)) {
-    return { error: '구글이 등록한 AI 키를 받지 않았습니다(지웠거나 막힌 키일 수 있습니다). 설정에서 키를 다시 등록하세요.', code: 'ai_key_invalid' };
+    // err.message 는 '구글 본문 앞 200자'라 JSON 이 잘려 있다 → 글자에서 직접 뽑는다
+    const msg = String(err.message || '');
+    const why = [msg.match(/"reason"\s*:\s*"([^"]+)"/)?.[1], msg.match(/"message"\s*:\s*"([^"]+)"/)?.[1]].filter(Boolean).join(' · ');
+    return { error: `구글이 등록한 AI 키를 받지 않았습니다(지웠거나 막힌 키일 수 있습니다). 설정에서 키를 다시 등록하세요. (구글 응답: HTTP ${err.status}${why ? ` ${why}` : ''})`, code: 'ai_key_invalid' };
   }
   return { error: err.message };
+}
+
+// 구글 오류 본문에서 이유만 뽑는다. 예) "API_KEY_INVALID · API key not valid..." — 키 원문은 본문에 없다
+async function geminiErrorReason(r) {
+  const text = await r.text().catch(() => '');
+  try {
+    const e = JSON.parse(text).error || {};
+    const reason = (e.details || []).find((d) => d && d.reason)?.reason || e.status || '';
+    return [reason, e.message].filter(Boolean).join(' · ').slice(0, 200);
+  } catch {
+    return text.slice(0, 200) || '(본문 없음)';
+  }
 }
 
 // 구글에 그 키로 쓸 수 있는 모델 목록을 묻는다. 키 확인(P8)과 모델 드롭다운(P9)이 같이 쓴다 — 글 생성 한도를 쓰지 않는다.
@@ -1180,11 +1195,14 @@ async function listGeminiModels(key) {
       return { bad: { status: 502, error: '구글에 키를 확인하지 못했습니다. 잠시 뒤 다시 시도하세요.' } };
     }
     if (!r.ok) {
+      // 400 에는 '키가 틀림' 말고도 '서버 위치 미지원' · '만료' 같은 다른 이유가 섞여 온다. 이유를 버리면 원인을 못 찾는다
+      const why = await geminiErrorReason(r);
+      console.warn(`[AI 키 확인 거절] HTTP ${r.status} ${why}`);
       if (r.status === 400 || r.status === 401) {
-        return { bad: { status: 400, code: 'ai_key_invalid', error: '구글이 이 키를 받지 않았습니다. AI Studio 에서 복사한 키가 맞는지 확인하세요.' } };
+        return { bad: { status: 400, code: 'ai_key_invalid', error: `구글이 이 키를 받지 않았습니다. AI Studio 에서 복사한 키가 맞는지 확인하세요. (구글 응답: ${why})` } };
       }
       if (r.status === 403) {
-        return { bad: { status: 400, code: 'ai_key_invalid', error: '이 키로는 Gemini API 를 쓸 수 없습니다. AI Studio 에서 만든 키인지, 키 사용 제한을 확인하세요.' } };
+        return { bad: { status: 400, code: 'ai_key_invalid', error: `이 키로는 Gemini API 를 쓸 수 없습니다. AI Studio 에서 만든 키인지, 키 사용 제한을 확인하세요. (구글 응답: ${why})` } };
       }
       if (r.status === 429) return { bad: { status: 429, error: '구글이 잠시 확인을 막았습니다. 1분쯤 뒤 다시 시도하세요.' } };
       return { bad: { status: 502, error: `구글에 키를 확인하지 못했습니다(HTTP ${r.status}). 잠시 뒤 다시 시도하세요.` } };
